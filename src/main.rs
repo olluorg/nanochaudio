@@ -171,6 +171,11 @@ fn open_db(path: &str) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS episode_details (
              topic TEXT NOT NULL, video TEXT NOT NULL, title TEXT, published_at INTEGER,
              PRIMARY KEY (topic, video)
+         );
+         CREATE TABLE IF NOT EXISTS episode_covers (
+             topic TEXT NOT NULL, video TEXT NOT NULL, audio_post INTEGER NOT NULL,
+             state TEXT NOT NULL DEFAULT 'queued', photo_post INTEGER,
+             PRIMARY KEY (topic, video)
          );",
     )?;
     Ok(db)
@@ -864,13 +869,20 @@ async fn publish(db: &Connection, cfg: &Config, tg: &Telegram) -> Result<()> {
         })).await {
             Ok(message) => {
                 let tx = db.unchecked_transaction()?;
+                let post = message["message_id"].as_i64();
                 tx.execute("UPDATE episodes SET state='published',destination=?3 WHERE topic=?1 AND video=?2",
-                    params![topic.id, video, message["message_id"].as_i64()])?;
+                    params![topic.id, video, post])?;
                 tx.execute(
                     "INSERT INTO episode_details(topic,video,published_at) VALUES (?1,?2,?3)
                      ON CONFLICT(topic,video) DO UPDATE SET published_at=excluded.published_at",
                     params![topic.id, video, message["date"].as_i64().unwrap_or_else(|| Utc::now().timestamp())],
                 )?;
+                if let Some(post) = post {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO episode_covers(topic,video,audio_post) VALUES (?1,?2,?3)",
+                        params![topic.id, video, post],
+                    )?;
+                }
                 tx.commit()?;
                 println!("{}: published {video}", topic.id);
             }
@@ -878,6 +890,61 @@ async fn publish(db: &Connection, cfg: &Config, tg: &Telegram) -> Result<()> {
                 let state = match error { CallError::Rejected(_) => "forward_failed", CallError::Uncertain => "uncertain" };
                 db.execute("UPDATE episodes SET state=?3 WHERE topic=?1 AND video=?2", params![topic.id, video, state])?;
                 tg.notice(cfg.service_chat_id, format!("{}: {video}: {error}", topic.id)).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cover_request(topic: &Topic, video: &str, audio_post: i64) -> Value {
+    json!({
+        "chat_id": topic.channel_id,
+        "photo": format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg"),
+        "reply_parameters": {"message_id": audio_post},
+        "disable_notification": true
+    })
+}
+
+async fn publish_covers(db: &Connection, cfg: &Config, tg: &Telegram) -> Result<()> {
+    for topic in &cfg.topics {
+        let next = db.query_row(
+            "SELECT video,audio_post FROM episode_covers WHERE topic=?1 AND state='queued' ORDER BY audio_post LIMIT 1",
+            [&topic.id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        ).optional()?;
+        let Some((video, audio_post)) = next else {
+            continue;
+        };
+        // A crash or lost response after sendPhoto must not duplicate an existing cover.
+        let claimed = db.execute(
+            "UPDATE episode_covers SET state='uncertain' WHERE topic=?1 AND video=?2 AND state='queued'",
+            params![topic.id, video],
+        )?;
+        if claimed == 0 {
+            continue;
+        }
+        match tg
+            .call("sendPhoto", cover_request(topic, &video, audio_post))
+            .await
+        {
+            Ok(message) => {
+                db.execute(
+                    "UPDATE episode_covers SET state='sent',photo_post=?3 WHERE topic=?1 AND video=?2",
+                    params![topic.id, video, message["message_id"].as_i64()],
+                )?;
+            }
+            Err(error) => {
+                if matches!(error, CallError::Rejected(_)) {
+                    db.execute(
+                        "UPDATE episode_covers SET state='failed' WHERE topic=?1 AND video=?2",
+                        params![topic.id, video],
+                    )?;
+                }
+                tg.notice(
+                    cfg.service_chat_id,
+                    format!("{}: обложка выпуска {video}: {error}", topic.id),
+                )
+                .await;
             }
         }
     }
@@ -954,6 +1021,7 @@ async fn main() -> Result<()> {
 
     loop {
         publish(&db, &cfg, &tg).await?;
+        publish_covers(&db, &cfg, &tg).await?;
         prepare(&db, &cfg, &tg).await?;
         let offset = db
             .query_row("SELECT value FROM settings WHERE key='offset'", [], |r| {
