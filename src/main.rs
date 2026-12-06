@@ -859,7 +859,7 @@ async fn publish(db: &Connection, cfg: &Config, tg: &Telegram) -> Result<()> {
                 }
             }
             Reservation::Episode(video, audio) => {
-                if let Err(error) = forward_episode(db, cfg, tg, topic, &video, audio).await? {
+                if let Err(error) = publish_episode(db, cfg, tg, topic, &video, audio).await? {
                     tg.notice(
                         cfg.service_chat_id,
                         format!("{}: {video}: {error}", topic.id),
@@ -912,7 +912,24 @@ fn reserve_episode(db: &Connection, topic: &Topic, slot: Option<&str>) -> Result
     Ok(Reservation::Episode(video, audio))
 }
 
-async fn forward_episode(
+fn mark_publication_error(
+    db: &Connection,
+    topic: &Topic,
+    video: &str,
+    error: &CallError,
+) -> Result<()> {
+    let state = match error {
+        CallError::Rejected(_) => "forward_failed",
+        CallError::Uncertain => "uncertain",
+    };
+    db.execute(
+        "UPDATE episodes SET state=?3 WHERE topic=?1 AND video=?2",
+        params![topic.id, video, state],
+    )?;
+    Ok(())
+}
+
+async fn publish_episode(
     db: &Connection,
     cfg: &Config,
     tg: &Telegram,
@@ -920,6 +937,34 @@ async fn forward_episode(
     video: &str,
     audio: i64,
 ) -> Result<std::result::Result<Option<i64>, CallError>> {
+    let photo = tg
+        .call(
+            "sendPhoto",
+            json!({
+                "chat_id": topic.channel_id,
+                "photo": format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg"),
+                "disable_notification": true
+            }),
+        )
+        .await
+        .and_then(|message| message["message_id"].as_i64().ok_or(CallError::Uncertain));
+    let photo_post = match photo {
+        Ok(post) => post,
+        Err(error) => {
+            mark_publication_error(db, topic, video, &error)?;
+            let error = match error {
+                CallError::Rejected(reason) => CallError::Rejected(format!("обложка: {reason}")),
+                CallError::Uncertain => CallError::Uncertain,
+            };
+            return Ok(Err(error));
+        }
+    };
+    // The existing cover table requires an audio ID. Zero means no audio has been sent yet.
+    db.execute(
+        "INSERT INTO episode_covers(topic,video,audio_post,state,photo_post) VALUES (?1,?2,0,'sent',?3)
+         ON CONFLICT(topic,video) DO UPDATE SET audio_post=0,state='sent',photo_post=excluded.photo_post",
+        params![topic.id, video, photo_post],
+    )?;
     match tg
         .call(
             "forwardMessage",
@@ -949,7 +994,7 @@ async fn forward_episode(
             )?;
             if let Some(post) = post {
                 tx.execute(
-                    "INSERT OR IGNORE INTO episode_covers(topic,video,audio_post) VALUES (?1,?2,?3)",
+                    "UPDATE episode_covers SET audio_post=?3 WHERE topic=?1 AND video=?2",
                     params![topic.id, video, post],
                 )?;
             }
@@ -958,14 +1003,33 @@ async fn forward_episode(
             Ok(Ok(post))
         }
         Err(error) => {
-            let state = match error {
-                CallError::Rejected(_) => "forward_failed",
-                CallError::Uncertain => "uncertain",
-            };
-            db.execute(
-                "UPDATE episodes SET state=?3 WHERE topic=?1 AND video=?2",
-                params![topic.id, video, state],
-            )?;
+            mark_publication_error(db, topic, video, &error)?;
+            if matches!(error, CallError::Rejected(_)) {
+                match tg
+                    .call(
+                        "deleteMessage",
+                        json!({"chat_id":topic.channel_id,"message_id":photo_post}),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        db.execute(
+                            "UPDATE episode_covers SET state='removed' WHERE topic=?1 AND video=?2",
+                            params![topic.id, video],
+                        )?;
+                    }
+                    Err(cleanup) => {
+                        tg.notice(
+                            cfg.service_chat_id,
+                            format!(
+                                "{}: не удалось убрать обложку выпуска {video}: {cleanup}",
+                                topic.id
+                            ),
+                        )
+                        .await;
+                    }
+                }
+            }
             Ok(Err(error))
         }
     }
@@ -980,7 +1044,7 @@ async fn publish_manually(
     let Reservation::Episode(video, audio) = reserve_episode(db, topic, None)? else {
         return Ok(format!("{}: готовых рассказов пока нет.", topic.id));
     };
-    let reply = match forward_episode(db, cfg, tg, topic, &video, audio).await? {
+    let reply = match publish_episode(db, cfg, tg, topic, &video, audio).await? {
         Ok(post) => {
             let link = post.and_then(|post| post_url(topic, post));
             match link {
@@ -995,61 +1059,6 @@ async fn publish_manually(
         Err(error) => format!("{}: публикация отклонена. {error}", topic.id),
     };
     Ok(reply)
-}
-
-fn cover_request(topic: &Topic, video: &str, audio_post: i64) -> Value {
-    json!({
-        "chat_id": topic.channel_id,
-        "photo": format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg"),
-        "reply_parameters": {"message_id": audio_post},
-        "disable_notification": true
-    })
-}
-
-async fn publish_covers(db: &Connection, cfg: &Config, tg: &Telegram) -> Result<()> {
-    for topic in &cfg.topics {
-        let next = db.query_row(
-            "SELECT video,audio_post FROM episode_covers WHERE topic=?1 AND state='queued' ORDER BY audio_post LIMIT 1",
-            [&topic.id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        ).optional()?;
-        let Some((video, audio_post)) = next else {
-            continue;
-        };
-        // A crash or lost response after sendPhoto must not duplicate an existing cover.
-        let claimed = db.execute(
-            "UPDATE episode_covers SET state='uncertain' WHERE topic=?1 AND video=?2 AND state='queued'",
-            params![topic.id, video],
-        )?;
-        if claimed == 0 {
-            continue;
-        }
-        match tg
-            .call("sendPhoto", cover_request(topic, &video, audio_post))
-            .await
-        {
-            Ok(message) => {
-                db.execute(
-                    "UPDATE episode_covers SET state='sent',photo_post=?3 WHERE topic=?1 AND video=?2",
-                    params![topic.id, video, message["message_id"].as_i64()],
-                )?;
-            }
-            Err(error) => {
-                if matches!(error, CallError::Rejected(_)) {
-                    db.execute(
-                        "UPDATE episode_covers SET state='failed' WHERE topic=?1 AND video=?2",
-                        params![topic.id, video],
-                    )?;
-                }
-                tg.notice(
-                    cfg.service_chat_id,
-                    format!("{}: обложка выпуска {video}: {error}", topic.id),
-                )
-                .await;
-            }
-        }
-    }
-    Ok(())
 }
 
 #[tokio::main]
@@ -1122,7 +1131,6 @@ async fn main() -> Result<()> {
 
     loop {
         publish(&db, &cfg, &tg).await?;
-        publish_covers(&db, &cfg, &tg).await?;
         prepare(&db, &cfg, &tg).await?;
         let offset = db
             .query_row("SELECT value FROM settings WHERE key='offset'", [], |r| {
