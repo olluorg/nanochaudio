@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
 use reqwest::{Client, Url};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -259,6 +259,7 @@ struct AdminReply {
     chat: i64,
     lines: Vec<String>,
     refresh: bool,
+    publish_topic: Option<String>,
 }
 
 fn admin_command(
@@ -290,7 +291,7 @@ fn admin_command(
     if !target.eq_ignore_ascii_case(bot_username)
         || !matches!(
             command,
-            "/addsource" | "/sources" | "/status" | "/published"
+            "/addsource" | "/sources" | "/status" | "/published" | "/publish"
         )
     {
         return Ok(None);
@@ -299,8 +300,24 @@ fn admin_command(
         chat,
         lines: vec![],
         refresh: false,
+        publish_topic: None,
     };
     let topic_id = words.next();
+    if command == "/publish" {
+        let topic = match topic_id {
+            Some(id) => cfg.topics.iter().find(|topic| topic.id == id),
+            None if cfg.topics.len() == 1 => cfg.topics.first(),
+            None => None,
+        };
+        if let Some(topic) = topic.filter(|_| words.next().is_none()) {
+            reply.publish_topic = Some(topic.id.clone());
+        } else {
+            reply
+                .lines
+                .push("Команда: /publish <тема>. Напишите /sources, чтобы увидеть темы.".into());
+        }
+        return Ok(Some(reply));
+    }
     if matches!(command, "/status" | "/published") {
         let topics: Vec<_> = cfg
             .topics
@@ -332,7 +349,7 @@ fn admin_command(
             .collect::<Vec<_>>()
             .join(", ");
         reply.lines.push(format!(
-            "Команды: /addsource тема ссылка, /sources тема, /status, /published. Темы: {topics}"
+            "Команды: /addsource тема ссылка, /sources тема, /status, /published, /publish тема. Темы: {topics}"
         ));
         return Ok(Some(reply));
     };
@@ -504,6 +521,17 @@ fn topic_status(db: &Connection, topic: &Topic, now: DateTime<Tz>) -> Result<Vec
     Ok(lines)
 }
 
+fn post_url(topic: &Topic, post: i64) -> Option<String> {
+    if let Some(name) = &topic.channel_username {
+        return Some(format!("https://t.me/{name}/{post}"));
+    }
+    let channel = topic.channel_id.to_string();
+    Some(format!(
+        "https://t.me/c/{}/{post}",
+        channel.strip_prefix("-100")?
+    ))
+}
+
 fn published_posts(
     db: &Connection,
     topic: &Topic,
@@ -516,11 +544,10 @@ fn published_posts(
          LEFT JOIN episode_details d ON d.topic=e.topic AND d.video=e.video
          LEFT JOIN slots s ON s.topic=e.topic AND s.video=e.video
          WHERE e.topic=?1 AND e.state='published'
-         ORDER BY s.slot DESC, e.destination DESC LIMIT ?2",
+         ORDER BY e.destination DESC, d.published_at DESC, s.slot DESC LIMIT ?2",
     )?;
     let mut rows = stmt.query(params![topic.id, limit])?;
     let mut lines = vec![format!("Последние публикации · {}", topic.id)];
-    let channel = topic.channel_id.to_string();
     while let Some(row) = rows.next()? {
         let video: String = row.get(0)?;
         let destination: Option<i64> = row.get(1)?;
@@ -546,16 +573,7 @@ fn published_posts(
             .take(180)
             .collect();
         let link = destination
-            .and_then(|post| {
-                if let Some(name) = &topic.channel_username {
-                    Some(format!("https://t.me/{name}/{post}"))
-                } else {
-                    Some(format!(
-                        "https://t.me/c/{}/{post}",
-                        channel.strip_prefix("-100")?
-                    ))
-                }
-            })
+            .and_then(|post| post_url(topic, post))
             .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={video}"));
         lines.push(format!("• {timestamp} · {title}\n{link}"));
     }
@@ -825,75 +843,158 @@ async fn publish(db: &Connection, cfg: &Config, tg: &Telegram) -> Result<()> {
         if now.naive_local() - slot_time >= chrono::Duration::minutes(40) {
             continue;
         }
-        let slot = slot_time.to_string();
-        let tx = db.unchecked_transaction()?;
+        match reserve_episode(db, topic, Some(&slot_time.to_string()))? {
+            Reservation::Occupied => {}
+            Reservation::Empty => {
+                let first = db.execute(
+                    "INSERT OR IGNORE INTO alerts VALUES (?1,?2)",
+                    params![topic.id, date.to_string()],
+                )? > 0;
+                if first {
+                    tg.notice(
+                        cfg.service_chat_id,
+                        format!("{}: нет готового аудио на текущий слот", topic.id),
+                    )
+                    .await;
+                }
+            }
+            Reservation::Episode(video, audio) => {
+                if let Err(error) = forward_episode(db, cfg, tg, topic, &video, audio).await? {
+                    tg.notice(
+                        cfg.service_chat_id,
+                        format!("{}: {video}: {error}", topic.id),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum Reservation {
+    Occupied,
+    Empty,
+    Episode(String, i64),
+}
+
+fn reserve_episode(db: &Connection, topic: &Topic, slot: Option<&str>) -> Result<Reservation> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    if let Some(slot) = slot {
         let occupied: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM slots WHERE topic=?1 AND slot=?2)",
             params![topic.id, slot],
             |r| r.get(0),
         )?;
         if occupied {
-            continue;
+            return Ok(Reservation::Occupied);
         }
-        let episode = tx.query_row(
-            "SELECT video,audio FROM episodes WHERE topic=?1 AND state='ready' ORDER BY requested,video LIMIT 1",
-            [&topic.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        ).optional()?;
-        let Some((video, audio)) = episode else {
-            let first = tx.execute(
-                "INSERT OR IGNORE INTO alerts VALUES (?1,?2)",
-                params![topic.id, date.to_string()],
-            )? > 0;
-            tx.commit()?;
-            if first {
-                tg.notice(
-                    cfg.service_chat_id,
-                    format!("{}: нет готового аудио на текущий слот", topic.id),
-                )
-                .await;
-            }
-            continue;
-        };
+    }
+    let episode = tx.query_row(
+        "SELECT video,audio FROM episodes WHERE topic=?1 AND state='ready' AND audio IS NOT NULL
+         ORDER BY requested,video LIMIT 1",
+        [&topic.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    ).optional()?;
+    let Some((video, audio)) = episode else {
+        return Ok(Reservation::Empty);
+    };
+    if let Some(slot) = slot {
         tx.execute(
             "INSERT INTO slots VALUES (?1,?2,?3)",
             params![topic.id, slot, video],
         )?;
-        tx.execute(
-            "UPDATE episodes SET state='forwarding' WHERE topic=?1 AND video=?2",
-            params![topic.id, video],
-        )?;
-        tx.commit()?;
+    }
+    tx.execute(
+        "UPDATE episodes SET state='forwarding' WHERE topic=?1 AND video=?2",
+        params![topic.id, video],
+    )?;
+    tx.commit()?;
+    Ok(Reservation::Episode(video, audio))
+}
 
-        match tg.call("forwardMessage", json!({
-            "chat_id":topic.channel_id, "from_chat_id":cfg.service_chat_id, "message_id":audio
-        })).await {
-            Ok(message) => {
-                let tx = db.unchecked_transaction()?;
-                let post = message["message_id"].as_i64();
-                tx.execute("UPDATE episodes SET state='published',destination=?3 WHERE topic=?1 AND video=?2",
-                    params![topic.id, video, post])?;
+async fn forward_episode(
+    db: &Connection,
+    cfg: &Config,
+    tg: &Telegram,
+    topic: &Topic,
+    video: &str,
+    audio: i64,
+) -> Result<std::result::Result<Option<i64>, CallError>> {
+    match tg
+        .call(
+            "forwardMessage",
+            json!({
+                "chat_id":topic.channel_id, "from_chat_id":cfg.service_chat_id, "message_id":audio
+            }),
+        )
+        .await
+    {
+        Ok(message) => {
+            let tx = db.unchecked_transaction()?;
+            let post = message["message_id"].as_i64();
+            tx.execute(
+                "UPDATE episodes SET state='published',destination=?3 WHERE topic=?1 AND video=?2",
+                params![topic.id, video, post],
+            )?;
+            tx.execute(
+                "INSERT INTO episode_details(topic,video,published_at) VALUES (?1,?2,?3)
+                 ON CONFLICT(topic,video) DO UPDATE SET published_at=excluded.published_at",
+                params![
+                    topic.id,
+                    video,
+                    message["date"]
+                        .as_i64()
+                        .unwrap_or_else(|| Utc::now().timestamp())
+                ],
+            )?;
+            if let Some(post) = post {
                 tx.execute(
-                    "INSERT INTO episode_details(topic,video,published_at) VALUES (?1,?2,?3)
-                     ON CONFLICT(topic,video) DO UPDATE SET published_at=excluded.published_at",
-                    params![topic.id, video, message["date"].as_i64().unwrap_or_else(|| Utc::now().timestamp())],
+                    "INSERT OR IGNORE INTO episode_covers(topic,video,audio_post) VALUES (?1,?2,?3)",
+                    params![topic.id, video, post],
                 )?;
-                if let Some(post) = post {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO episode_covers(topic,video,audio_post) VALUES (?1,?2,?3)",
-                        params![topic.id, video, post],
-                    )?;
-                }
-                tx.commit()?;
-                println!("{}: published {video}", topic.id);
             }
-            Err(error) => {
-                let state = match error { CallError::Rejected(_) => "forward_failed", CallError::Uncertain => "uncertain" };
-                db.execute("UPDATE episodes SET state=?3 WHERE topic=?1 AND video=?2", params![topic.id, video, state])?;
-                tg.notice(cfg.service_chat_id, format!("{}: {video}: {error}", topic.id)).await;
-            }
+            tx.commit()?;
+            println!("{}: published {video}", topic.id);
+            Ok(Ok(post))
+        }
+        Err(error) => {
+            let state = match error {
+                CallError::Rejected(_) => "forward_failed",
+                CallError::Uncertain => "uncertain",
+            };
+            db.execute(
+                "UPDATE episodes SET state=?3 WHERE topic=?1 AND video=?2",
+                params![topic.id, video, state],
+            )?;
+            Ok(Err(error))
         }
     }
-    Ok(())
+}
+
+async fn publish_manually(
+    db: &Connection,
+    cfg: &Config,
+    tg: &Telegram,
+    topic: &Topic,
+) -> Result<String> {
+    let Reservation::Episode(video, audio) = reserve_episode(db, topic, None)? else {
+        return Ok(format!("{}: готовых рассказов пока нет.", topic.id));
+    };
+    let reply = match forward_episode(db, cfg, tg, topic, &video, audio).await? {
+        Ok(post) => {
+            let link = post.and_then(|post| post_url(topic, post));
+            match link {
+                Some(link) => format!("Опубликовано вне расписания · {}\n{link}", topic.id),
+                None => format!("Опубликовано вне расписания · {}", topic.id),
+            }
+        }
+        Err(CallError::Uncertain) => format!(
+            "{}: Telegram не подтвердил публикацию. Проверьте канал.",
+            topic.id
+        ),
+        Err(error) => format!("{}: публикация отклонена. {error}", topic.id),
+    };
+    Ok(reply)
 }
 
 fn cover_request(topic: &Topic, video: &str, audio_post: i64) -> Value {
@@ -1040,7 +1141,17 @@ async fn main() -> Result<()> {
                 for update in updates.as_array().context("getUpdates returned no array")? {
                     let reply = admin_command(&db, &cfg, &update["message"], bot_username)?;
                     apply_update(&db, &cfg, update)?;
-                    if let Some(reply) = reply {
+                    if let Some(mut reply) = reply {
+                        if let Some(topic_id) = &reply.publish_topic {
+                            let topic = cfg
+                                .topics
+                                .iter()
+                                .find(|topic| &topic.id == topic_id)
+                                .context("Manual publication selected an unknown topic")?;
+                            reply
+                                .lines
+                                .push(publish_manually(&db, &cfg, &tg, topic).await?);
+                        }
                         if reply.refresh {
                             source_changed.notify_one();
                         }
@@ -1069,6 +1180,48 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_publication_requires_admin_and_leaves_scheduled_slot_available() -> Result<()> {
+        let mut cfg: Config = serde_json::from_str(include_str!("../config.example.json"))?;
+        cfg.source_admin_ids = vec![42];
+        let topic = &cfg.topics[0];
+        let db = open_db(":memory:")?;
+        let mut msg = json!({
+            "from": {"id": 99, "is_bot": false},
+            "chat": {"id": cfg.service_chat_id, "type": "group"},
+            "text": "/publish@NaNochAudioBot horror"
+        });
+        assert!(admin_command(&db, &cfg, &msg, "NaNochAudioBot")?.is_none());
+        msg["from"]["id"] = json!(42);
+        let reply = admin_command(&db, &cfg, &msg, "NaNochAudioBot")?.unwrap();
+        assert_eq!(reply.publish_topic.as_deref(), Some("horror"));
+        assert!(matches!(
+            reserve_episode(&db, topic, None)?,
+            Reservation::Empty
+        ));
+        db.execute(
+            "INSERT INTO episodes(topic,video,source,discovered,rank,state,requested,audio)
+             VALUES ('horror','abcdefghijk','test',1,0,'ready',1,10),
+                    ('horror','ABCDEFGHIJK','test',1,1,'ready',2,11)",
+            [],
+        )?;
+        assert!(matches!(
+            reserve_episode(&db, topic, None)?,
+            Reservation::Episode(video, 10) if video == "abcdefghijk"
+        ));
+        let slots: u32 = db.query_row("SELECT count(*) FROM slots", [], |row| row.get(0))?;
+        assert_eq!(slots, 0);
+        assert!(matches!(
+            reserve_episode(&db, topic, Some("2026-12-06 20:00:00"))?,
+            Reservation::Episode(video, 11) if video == "ABCDEFGHIJK"
+        ));
+        assert!(matches!(
+            reserve_episode(&db, topic, Some("2026-12-06 20:00:00"))?,
+            Reservation::Occupied
+        ));
+        Ok(())
+    }
 
     #[test]
     fn status_respects_start_threshold_and_occupied_slots() -> Result<()> {
