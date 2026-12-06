@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use chrono::{NaiveTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
 use reqwest::{Client, Url};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -27,6 +27,8 @@ struct Config {
 struct Topic {
     id: String,
     channel_id: i64,
+    #[serde(default)]
+    channel_username: Option<String>,
     times: Vec<NaiveTime>,
     ready_target: u32,
     #[serde(default)]
@@ -63,6 +65,9 @@ impl Config {
                 || !channels.insert(topic.channel_id)
                 || topic.channel_id >= 0
                 || topic.channel_id == self.service_chat_id
+                || topic.channel_username.as_deref().is_some_and(|name| {
+                    name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                })
                 || topic.times.is_empty()
                 || topic.times.windows(2).any(|pair| pair[0] == pair[1])
                 || topic.ready_target == 0
@@ -162,6 +167,10 @@ fn open_db(path: &str) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS indexed_sources (
              topic TEXT NOT NULL, url TEXT NOT NULL,
              PRIMARY KEY (topic, url)
+         );
+         CREATE TABLE IF NOT EXISTS episode_details (
+             topic TEXT NOT NULL, video TEXT NOT NULL, title TEXT, published_at INTEGER,
+             PRIMARY KEY (topic, video)
          );",
     )?;
     Ok(db)
@@ -241,18 +250,18 @@ fn topic_sources(db: &Connection, topic: &Topic) -> Result<Vec<String>> {
     Ok(sources)
 }
 
-struct SourceReply {
+struct AdminReply {
     chat: i64,
     lines: Vec<String>,
     refresh: bool,
 }
 
-fn source_command(
+fn admin_command(
     db: &Connection,
     cfg: &Config,
     message: &Value,
     bot_username: &str,
-) -> Result<Option<SourceReply>> {
+) -> Result<Option<AdminReply>> {
     let sender = &message["from"];
     let Some(chat) = message["chat"]["id"].as_i64() else {
         return Ok(None);
@@ -273,15 +282,44 @@ fn source_command(
         return Ok(None);
     };
     let (command, target) = head.split_once('@').unwrap_or((head, bot_username));
-    if !target.eq_ignore_ascii_case(bot_username) || !matches!(command, "/addsource" | "/sources") {
+    if !target.eq_ignore_ascii_case(bot_username)
+        || !matches!(
+            command,
+            "/addsource" | "/sources" | "/status" | "/published"
+        )
+    {
         return Ok(None);
     }
-    let mut reply = SourceReply {
+    let mut reply = AdminReply {
         chat,
         lines: vec![],
         refresh: false,
     };
-    let Some(topic_id) = words.next() else {
+    let topic_id = words.next();
+    if matches!(command, "/status" | "/published") {
+        let topics: Vec<_> = cfg
+            .topics
+            .iter()
+            .filter(|topic| topic_id.is_none_or(|id| id == topic.id))
+            .collect();
+        if topics.is_empty() {
+            reply
+                .lines
+                .push("Неизвестная тема. Напишите /sources, чтобы увидеть темы.".into());
+        }
+        let now = Utc::now().with_timezone(&cfg.timezone);
+        for topic in topics {
+            if command == "/status" {
+                reply.lines.extend(topic_status(db, topic, now)?);
+            } else {
+                reply
+                    .lines
+                    .extend(published_posts(db, topic, cfg.timezone, 8)?);
+            }
+        }
+        return Ok(Some(reply));
+    }
+    let Some(topic_id) = topic_id else {
         let topics = cfg
             .topics
             .iter()
@@ -289,7 +327,7 @@ fn source_command(
             .collect::<Vec<_>>()
             .join(", ");
         reply.lines.push(format!(
-            "Использование: /addsource тема ссылка или /sources тема. Темы: {topics}"
+            "Команды: /addsource тема ссылка, /sources тема, /status, /published. Темы: {topics}"
         ));
         return Ok(Some(reply));
     };
@@ -332,6 +370,194 @@ fn source_command(
         reply.lines.push("Укажите канал в формате @username, https://www.youtube.com/@username или https://www.youtube.com/channel/UC…".into());
     }
     Ok(Some(reply))
+}
+
+fn first_full_evening(now: NaiveDateTime, first: NaiveTime) -> Result<NaiveDate> {
+    if now.time() <= first {
+        return Ok(now.date());
+    }
+    now.date()
+        .succ_opt()
+        .context("Cannot compute the next publication day")
+}
+
+fn next_slot(
+    db: &Connection,
+    topic: &Topic,
+    now: NaiveDateTime,
+    mut day: NaiveDate,
+    ready: u32,
+) -> Result<NaiveDateTime> {
+    day = day.max(now.date());
+    if day == now.date() {
+        let current = topic.times.iter().rev().find(|time| **time <= now.time());
+        for time in &topic.times {
+            let slot = day.and_time(*time);
+            if slot <= now
+                && !(ready > 0
+                    && current == Some(time)
+                    && now - slot < chrono::Duration::minutes(40))
+            {
+                continue;
+            }
+            let occupied: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM slots WHERE topic=?1 AND slot=?2)",
+                params![topic.id, slot.to_string()],
+                |row| row.get(0),
+            )?;
+            if !occupied {
+                return Ok(slot);
+            }
+        }
+        day = day
+            .succ_opt()
+            .context("Cannot compute the next publication day")?;
+    }
+    Ok(day.and_time(topic.times[0]))
+}
+
+fn topic_status(db: &Connection, topic: &Topic, now: DateTime<Tz>) -> Result<Vec<String>> {
+    let mut stmt =
+        db.prepare("SELECT state, count(*) FROM episodes WHERE topic=?1 GROUP BY state")?;
+    let counts = stmt
+        .query_map([&topic.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+        })?
+        .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+    let count = |state: &str| counts.get(state).copied().unwrap_or_default();
+    let total: u32 = counts.values().sum();
+    let ready = count("ready");
+    let processed = db.query_row(
+        "SELECT count(*) FROM episodes WHERE topic=?1 AND audio IS NOT NULL",
+        [&topic.id],
+        |r| r.get::<_, u32>(0),
+    )?;
+    let sources = topic_sources(db, topic)?;
+    let mut indexed = 0;
+    for source in &sources {
+        indexed += db.query_row(
+            "SELECT count(*) FROM indexed_sources WHERE topic=?1 AND url=?2",
+            params![topic.id, source],
+            |r| r.get::<_, u32>(0),
+        )?;
+    }
+    let mut lines = vec![
+        format!("Статус темы {}", topic.id),
+        format!(
+            "Архивы проиндексированы: {indexed}/{}. Выпусков найдено: {total}.",
+            sources.len()
+        ),
+        format!(
+            "Аудио подготовлено всего: {processed}. Готово к публикации: {ready}/{}.",
+            topic.ready_target
+        ),
+        format!(
+            "Ждут загрузки: {}. Обрабатываются: {}.",
+            count("queued"),
+            count("requested")
+        ),
+        format!(
+            "Опубликовано: {}. Ошибок загрузки: {}. Проблем с публикацией: {}.",
+            count("published"),
+            count("failed"),
+            count("forward_failed") + count("uncertain")
+        ),
+    ];
+    let start: Option<String> = db
+        .query_row(
+            "SELECT day FROM publication_start WHERE topic=?1",
+            [&topic.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if start.is_none() && ready < topic.start_ready {
+        lines.push(format!(
+            "Первый пост ещё не назначен. До старта нужно {} аудио.",
+            topic.start_ready - ready
+        ));
+    } else {
+        let day = match start {
+            Some(day) => day.parse::<NaiveDate>()?,
+            None if topic.start_ready > 0 => first_full_evening(now.naive_local(), topic.times[0])?,
+            None => now.date_naive(),
+        };
+        let slot = next_slot(db, topic, now.naive_local(), day, ready)?;
+        let label = if ready > 0 {
+            "Ближайшая публикация"
+        } else {
+            "Ближайший слот, если появится аудио"
+        };
+        lines.push(format!(
+            "{label}: {} ({})",
+            slot.format("%d.%m.%Y %H:%M"),
+            now.timezone()
+        ));
+    }
+    if count("published") > 0 {
+        lines.extend(published_posts(db, topic, now.timezone(), 1)?);
+    }
+    Ok(lines)
+}
+
+fn published_posts(
+    db: &Connection,
+    topic: &Topic,
+    timezone: Tz,
+    limit: u32,
+) -> Result<Vec<String>> {
+    let mut stmt = db.prepare(
+        "SELECT e.video, e.destination, d.title, d.published_at, s.slot
+         FROM episodes e
+         LEFT JOIN episode_details d ON d.topic=e.topic AND d.video=e.video
+         LEFT JOIN slots s ON s.topic=e.topic AND s.video=e.video
+         WHERE e.topic=?1 AND e.state='published'
+         ORDER BY s.slot DESC, e.destination DESC LIMIT ?2",
+    )?;
+    let mut rows = stmt.query(params![topic.id, limit])?;
+    let mut lines = vec![format!("Последние публикации · {}", topic.id)];
+    let channel = topic.channel_id.to_string();
+    while let Some(row) = rows.next()? {
+        let video: String = row.get(0)?;
+        let destination: Option<i64> = row.get(1)?;
+        let title: Option<String> = row.get(2)?;
+        let actual: Option<i64> = row.get(3)?;
+        let slot: Option<String> = row.get(4)?;
+        let timestamp = actual
+            .and_then(|ts| DateTime::from_timestamp(ts, 0))
+            .map(|date| {
+                date.with_timezone(&timezone)
+                    .format("%d.%m.%Y %H:%M")
+                    .to_string()
+            })
+            .or_else(|| {
+                let date = NaiveDateTime::parse_from_str(&slot?, "%Y-%m-%d %H:%M:%S%.f").ok()?;
+                Some(format!("слот {}", date.format("%d.%m.%Y %H:%M")))
+            })
+            .unwrap_or_else(|| "время неизвестно".into());
+        let title: String = title
+            .as_deref()
+            .unwrap_or(&video)
+            .chars()
+            .take(180)
+            .collect();
+        let link = destination
+            .and_then(|post| {
+                if let Some(name) = &topic.channel_username {
+                    Some(format!("https://t.me/{name}/{post}"))
+                } else {
+                    Some(format!(
+                        "https://t.me/c/{}/{post}",
+                        channel.strip_prefix("-100")?
+                    ))
+                }
+            })
+            .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={video}"));
+        lines.push(format!("• {timestamp} · {title}\n{link}"));
+    }
+    if lines.len() == 1 {
+        lines.push("Публикаций пока нет.".into());
+    }
+    Ok(lines)
 }
 
 #[derive(Deserialize)]
@@ -515,11 +741,23 @@ fn apply_update(db: &Connection, cfg: &Config, update: &Value) -> Result<()> {
                 .as_i64()
                 .filter(|_| message["audio"].is_object());
             if let Some(audio) = audio {
-                tx.execute(
+                let updated = tx.execute(
                     "UPDATE episodes SET state='ready',audio=?3 WHERE topic=?1 AND video=?2
                      AND state IN ('queued','requested','failed')",
                     params![topic, video, audio],
                 )?;
+                if updated > 0 {
+                    if let Some(title) = message["audio"]["title"]
+                        .as_str()
+                        .filter(|title| !title.is_empty())
+                    {
+                        tx.execute(
+                            "INSERT INTO episode_details(topic,video,title) VALUES (?1,?2,?3)
+                             ON CONFLICT(topic,video) DO UPDATE SET title=excluded.title",
+                            params![topic, video, title],
+                        )?;
+                    }
+                }
             } else if message["text"]
                 .as_str()
                 .is_some_and(|text| text.starts_with("sleepaudio error"))
@@ -562,12 +800,7 @@ async fn publish(db: &Connection, cfg: &Config, tg: &Telegram) -> Result<()> {
                     if ready < topic.start_ready {
                         continue;
                     }
-                    let start = if now.time() <= topic.times[0] {
-                        date
-                    } else {
-                        date.succ_opt()
-                            .context("Cannot compute the next publication day")?
-                    };
+                    let start = first_full_evening(now.naive_local(), topic.times[0])?;
                     db.execute(
                         "INSERT INTO publication_start VALUES (?1,?2)",
                         params![topic.id, start.to_string()],
@@ -630,8 +863,15 @@ async fn publish(db: &Connection, cfg: &Config, tg: &Telegram) -> Result<()> {
             "chat_id":topic.channel_id, "from_chat_id":cfg.service_chat_id, "message_id":audio
         })).await {
             Ok(message) => {
-                db.execute("UPDATE episodes SET state='published',destination=?3 WHERE topic=?1 AND video=?2",
+                let tx = db.unchecked_transaction()?;
+                tx.execute("UPDATE episodes SET state='published',destination=?3 WHERE topic=?1 AND video=?2",
                     params![topic.id, video, message["message_id"].as_i64()])?;
+                tx.execute(
+                    "INSERT INTO episode_details(topic,video,published_at) VALUES (?1,?2,?3)
+                     ON CONFLICT(topic,video) DO UPDATE SET published_at=excluded.published_at",
+                    params![topic.id, video, message["date"].as_i64().unwrap_or_else(|| Utc::now().timestamp())],
+                )?;
+                tx.commit()?;
                 println!("{}: published {video}", topic.id);
             }
             Err(error) => {
@@ -730,7 +970,7 @@ async fn main() -> Result<()> {
         {
             Ok(updates) => {
                 for update in updates.as_array().context("getUpdates returned no array")? {
-                    let reply = source_command(&db, &cfg, &update["message"], bot_username)?;
+                    let reply = admin_command(&db, &cfg, &update["message"], bot_username)?;
                     apply_update(&db, &cfg, update)?;
                     if let Some(reply) = reply {
                         if reply.refresh {
@@ -763,6 +1003,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_respects_start_threshold_and_occupied_slots() -> Result<()> {
+        let cfg: Config = serde_json::from_str(include_str!("../config.example.json"))?;
+        let topic = &cfg.topics[0];
+        let db = open_db(":memory:")?;
+        let now =
+            DateTime::parse_from_rfc3339("2026-12-06T20:10:00+03:00")?.with_timezone(&cfg.timezone);
+        assert!(topic_status(&db, topic, now)?
+            .join("\n")
+            .contains("нужно 28 аудио"));
+        db.execute(
+            "INSERT INTO publication_start VALUES ('horror','2026-12-06')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO episodes(topic,video,source,discovered,rank,state,audio,destination)
+             VALUES ('horror','abcdefghijk','test',1,0,'published',10,20),
+                    ('horror','ABCDEFGHIJK','test',1,1,'ready',11,NULL)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO slots VALUES ('horror','2026-12-06 20:00:00','abcdefghijk')",
+            [],
+        )?;
+        let status = topic_status(&db, topic, now)?.join("\n");
+        assert!(status.contains("Ближайшая публикация: 06.12.2026 20:40"));
+        assert!(status.contains("слот 06.12.2026 20:00"));
+        assert!(status.contains("https://t.me/c/9876543210/20"));
+        Ok(())
+    }
+
+    #[test]
     fn archive_scan_is_unlimited_and_refresh_reads_latest_fifty() {
         let source = "https://www.youtube.com/@reader";
         let archive = source_scan_command("yt-dlp", source, true);
@@ -787,27 +1058,27 @@ mod tests {
             "from": {"id": 99, "is_bot": false},
             "text": "/addsource horror https://m.youtube.com/@NightReader/videos?si=example"
         });
-        assert!(source_command(&db, &cfg, &message, "NaNochAudioBot")?.is_none());
+        assert!(admin_command(&db, &cfg, &message, "NaNochAudioBot")?.is_none());
         message["from"]["id"] = json!(42);
         assert!(
-            source_command(&db, &cfg, &message, "NaNochAudioBot")?
+            admin_command(&db, &cfg, &message, "NaNochAudioBot")?
                 .unwrap()
                 .refresh
         );
         message["text"] = json!("/addsource horror @NightReader");
         assert!(
-            !source_command(&db, &cfg, &message, "NaNochAudioBot")?
+            !admin_command(&db, &cfg, &message, "NaNochAudioBot")?
                 .unwrap()
                 .refresh
         );
         message["text"] = json!("/addsource horror https://example.com/@other");
         assert!(
-            !source_command(&db, &cfg, &message, "NaNochAudioBot")?
+            !admin_command(&db, &cfg, &message, "NaNochAudioBot")?
                 .unwrap()
                 .refresh
         );
         message["text"] = json!("/sources horror");
-        let reply = source_command(&db, &cfg, &message, "NaNochAudioBot")?.unwrap();
+        let reply = admin_command(&db, &cfg, &message, "NaNochAudioBot")?.unwrap();
         assert_eq!(reply.lines.len(), cfg.topics[0].sources.len() + 2);
         assert_eq!(
             reply.lines.last().unwrap(),
