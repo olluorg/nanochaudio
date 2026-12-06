@@ -1,0 +1,21 @@
+{
+  "service_chat_id": -1001234567890,
+  "media_bot_id": 1234567890,
+  "media_bot_username": "your_media_bot",
+  "timezone": "Europe/Moscow",
+  "database": "sleep.sqlite3",
+  "yt_dlp": "yt-dlp",
+  "source_admin_ids": [],
+  "topics": [
+    {
+      "id": "horror",
+      "channel_id": -1009876543210,
+      "times": ["20:00:00", "20:40:00", "21:20:00", "22:00:00"],
+      "ready_target": 28,
+      "start_ready": 28,
+      "min_seconds": 300,
+      "max_seconds": 10800,
+      "sources": []
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+/target/
+/config.json
+*.sqlite3*
+.env
+/tg-media-bot-admin.patch

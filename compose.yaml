@@ -1,0 +1,12 @@
+services:
+  nanochaudio:
+    image: ghcr.io/olluorg/nanochaudio:latest
+    restart: unless-stopped
+    env_file: .env
+    command: ["/config/config.json"]
+    volumes:
+      - ./config.json:/config/config.json:ro
+      - nanochaudio-data:/data
+
+volumes:
+  nanochaudio-data:
