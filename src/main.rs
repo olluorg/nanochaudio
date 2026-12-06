@@ -10,6 +10,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 
+mod admin_ui;
+
 #[derive(Deserialize)]
 struct Config {
     service_chat_id: i64,
@@ -29,6 +31,8 @@ struct Topic {
     channel_id: i64,
     #[serde(default)]
     channel_username: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
     times: Vec<NaiveTime>,
     ready_target: u32,
     #[serde(default)]
@@ -57,6 +61,7 @@ impl Config {
         for topic in &mut self.topics {
             topic.times.sort_unstable();
             if topic.id.is_empty()
+                || topic.id.len() > 48
                 || !topic
                     .id
                     .bytes()
@@ -129,10 +134,15 @@ impl Telegram {
     }
 
     async fn notice(&self, chat: i64, text: String) {
-        if let Err(error) = self
-            .call("sendMessage", json!({"chat_id":chat, "text":text}))
-            .await
-        {
+        self.reply(chat, text, None).await;
+    }
+
+    async fn reply(&self, chat: i64, text: String, markup: Option<Value>) {
+        let mut body = json!({"chat_id":chat, "text":text});
+        if let Some(markup) = markup {
+            body["reply_markup"] = markup;
+        }
+        if let Err(error) = self.call("sendMessage", body).await {
             eprintln!("{text}: {error}");
         }
     }
@@ -176,6 +186,11 @@ fn open_db(path: &str) -> Result<Connection> {
              topic TEXT NOT NULL, video TEXT NOT NULL, audio_post INTEGER NOT NULL,
              state TEXT NOT NULL DEFAULT 'queued', photo_post INTEGER,
              PRIMARY KEY (topic, video)
+         );
+         CREATE TABLE IF NOT EXISTS admin_ui_sessions (
+             chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, action TEXT NOT NULL,
+             topic TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL,
+             PRIMARY KEY (chat_id, user_id)
          );",
     )?;
     Ok(db)
@@ -260,6 +275,28 @@ struct AdminReply {
     lines: Vec<String>,
     refresh: bool,
     publish_topic: Option<String>,
+    markup: Option<Value>,
+}
+
+impl AdminReply {
+    fn new(chat: i64) -> Self {
+        Self {
+            chat,
+            lines: vec![],
+            refresh: false,
+            publish_topic: None,
+            markup: None,
+        }
+    }
+}
+
+fn admin_chat(cfg: &Config, sender: &Value, chat: &Value) -> Option<(i64, i64)> {
+    let user_id = sender["id"].as_i64()?;
+    let chat_id = chat["id"].as_i64()?;
+    (sender["is_bot"] == false
+        && cfg.source_admin_ids.contains(&user_id)
+        && (chat_id == cfg.service_chat_id || (chat["type"] == "private" && chat_id == user_id)))
+        .then_some((chat_id, user_id))
 }
 
 fn admin_command(
@@ -268,21 +305,22 @@ fn admin_command(
     message: &Value,
     bot_username: &str,
 ) -> Result<Option<AdminReply>> {
-    let sender = &message["from"];
-    let Some(chat) = message["chat"]["id"].as_i64() else {
+    let Some((chat, _)) = admin_chat(cfg, &message["from"], &message["chat"]) else {
         return Ok(None);
     };
-    if sender["is_bot"] != false
-        || !sender["id"]
-            .as_i64()
-            .is_some_and(|id| cfg.source_admin_ids.contains(&id))
-        || (chat != cfg.service_chat_id && message["chat"]["type"] != "private")
-    {
-        return Ok(None);
-    }
     let Some(text) = message["text"].as_str() else {
         return Ok(None);
     };
+    admin_command_text(db, cfg, chat, text, bot_username)
+}
+
+fn admin_command_text(
+    db: &Connection,
+    cfg: &Config,
+    chat: i64,
+    text: &str,
+    bot_username: &str,
+) -> Result<Option<AdminReply>> {
     let mut words = text.split_whitespace();
     let Some(head) = words.next() else {
         return Ok(None);
@@ -296,12 +334,7 @@ fn admin_command(
     {
         return Ok(None);
     }
-    let mut reply = AdminReply {
-        chat,
-        lines: vec![],
-        refresh: false,
-        publish_topic: None,
-    };
+    let mut reply = AdminReply::new(chat);
     let topic_id = words.next();
     if command == "/publish" {
         let topic = match topic_id {
@@ -1091,6 +1124,9 @@ async fn main() -> Result<()> {
     let bot_username = bot["username"]
         .as_str()
         .context("getMe returned no username")?;
+    if let Err(error) = tg.call("setMyCommands", admin_ui::commands()).await {
+        eprintln!("Could not register the Telegram menu: {error}");
+    }
     db.execute(
         "INSERT OR REPLACE INTO settings VALUES ('bot_id',?1)",
         [bot_id],
@@ -1141,13 +1177,26 @@ async fn main() -> Result<()> {
         match tg
             .call(
                 "getUpdates",
-                json!({"offset":offset,"timeout":15,"allowed_updates":["message"]}),
+                json!({"offset":offset,"timeout":15,"allowed_updates":["message","callback_query"]}),
             )
             .await
         {
             Ok(updates) => {
                 for update in updates.as_array().context("getUpdates returned no array")? {
-                    let reply = admin_command(&db, &cfg, &update["message"], bot_username)?;
+                    let callback = &update["callback_query"];
+                    let reply = if let Some(callback_id) = callback["id"].as_str() {
+                        let reply = admin_ui::callback(&db, &cfg, callback, bot_username)?;
+                        if let Err(error) = tg.call("answerCallbackQuery", json!({"callback_query_id": callback_id})).await {
+                            eprintln!("Could not acknowledge menu button: {error}");
+                        }
+                        reply
+                    } else {
+                        let message = &update["message"];
+                        match admin_ui::message(&db, &cfg, message, bot_id, bot_username)? {
+                            Some(reply) => Some(reply),
+                            None => admin_command(&db, &cfg, message, bot_username)?,
+                        }
+                    };
                     apply_update(&db, &cfg, update)?;
                     if let Some(mut reply) = reply {
                         if let Some(topic_id) = &reply.publish_topic {
@@ -1173,7 +1222,7 @@ async fn main() -> Result<()> {
                             }
                             text.push_str(&line);
                         }
-                        tg.notice(reply.chat, text).await;
+                        tg.reply(reply.chat, text, reply.markup).await;
                     }
                 }
             }
